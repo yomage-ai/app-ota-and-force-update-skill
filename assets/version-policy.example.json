@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-01-15T08:00:00Z",
+  "platforms": {
+    "ios": {
+      "latest_version": "1.1.0",
+      "min_supported_version": "1.0.0",
+      "force_update": false,
+      "store_url": "https://apps.apple.com/app/id0000000000",
+      "release_notes": {
+        "zh-Hans": "1. 优化了启动速度\n2. 修复了部分已知问题",
+        "en": "1. Faster cold start\n2. Fixed known issues"
+      }
+    },
+    "android": {
+      "latest_version": "1.1.0",
+      "min_supported_version": "1.0.0",
+      "force_update": false,
+      "store_url": "https://play.google.com/store/apps/details?id=com.example.app",
+      "release_notes": {
+        "zh-Hans": "1. 优化了启动速度\n2. 修复了部分已知问题",
+        "en": "1. Faster cold start\n2. Fixed known issues"
+      }
+    }
+  }
+}
