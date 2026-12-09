@@ -30,7 +30,8 @@
       "release_notes": {
         "zh-Hans": "1. 优化了启动速度\n2. 修复了部分机型偶发闪退的问题",
         "en": "1. Faster cold start\n2. Fixed occasional crashes on some devices"
-      }
+      },
+      "ota_urgent_update_ids": []
     }
   }
 }

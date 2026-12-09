@@ -21,7 +21,8 @@
       "release_notes": {
         "zh-Hans": "1. 优化了启动速度\n2. 修复了部分已知问题",
         "en": "1. Faster cold start\n2. Fixed known issues"
-      }
+      },
+      "ota_urgent_update_ids": []
     }
   }
 }
