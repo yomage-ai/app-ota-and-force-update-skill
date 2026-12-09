@@ -39,7 +39,8 @@
 - [ ] **长按排错信息**：确认关于页主版本号**依然显示真实原生版本号**（未被篡改）；长按版本号能显示当前热更短补丁 ID。
 - [ ] **保护态防打断验证**：处于未保存草稿或核心进行中任务时，确认不会触发自动重启或弹窗打断。
 - [ ] **商店强更优先级验证**：当同时存在商店强更和 OTA 补丁时，优先弹出商店强更，不冲突、不双弹。
-- [ ] **正式发布与回滚预案**：确认 `production` 正式包不会拉到 `staging` 补丁；熟悉一键回滚到上一个正常版本或内置包的命令，确保万一补丁出问题能在 1 分钟内止损。
+- [ ] **紧急补丁提示验证**：在 `staging` 发一条带紧急标记的补丁（自建服务用 manifest `metadata`，EAS 用版本策略 JSON 的 `ota_urgent_update_ids`）→ 确认在安全页弹出「重启即可生效」，在保护态页面不弹；再发一条不带标记的补丁，确认不弹、下次冷启动生效。
+- [ ] **正式发布与回滚预案**：确认 `production` 正式包不会拉到 `staging` 补丁；在 `staging` 实际演练一次回滚（EAS：`eas update:republish --group <上一组正常补丁的 ID>`，或 `eas update:roll-back-to-embedded` 回到内置版本；灰度中用 `eas update:revert-update-rollout`），确保万一补丁出问题能在几分钟内止损。
 
 ---
 
@@ -48,6 +49,8 @@
 | 现象 | 最常见原因 | 排查动作 |
 | --- | --- | --- |
 | 发了热更新，但真机怎么重启都不生效 | ① 测试包通道与发布通道不一致；② 补丁发布时间早于测试包构建时间；③ `runtimeVersion` 不匹配 | 核对安装包内通道配置、重新发一条更新时间戳的补丁、核对 `runtimeVersion` 字符串完全一致 |
+| 启动时同一个补丁被检查、下载两次 | `checkAutomatically` 仍是默认的 `ON_LOAD`，和代码里的手动检查叠加 | `app.json` 的 `updates.checkAutomatically` 改为 `ON_ERROR_RECOVERY`，重新打包（这是原生配置，热更新改不了） |
+| 开发时一调用检查更新就报错 | 开发模式 / Expo Go 里热更新模块未启用 | 调用前判断 `Updates.isEnabled`，为 `false` 时直接跳过 |
 | 调用 `reloadAsync()` 后 iOS 白屏 | iOS `SceneDelegate` 未把主 `window` 绑定到 `appDelegate.window` | 检查 `AppDelegate` / `SceneDelegate` 窗口赋值 |
 | 强更弹窗没弹，明明改了后台配置 | ① 后台 `latest_version` 写错或与本地版本比较有误；② 客户端误读了 JS 版本号而非原生版本号；③ 请求超时/跨域/缓存未刷新 | 打印本地原生版本号与接口实测返回 JSON 对比；检查 CDN 缓存头（建议对版本 JSON 设置较短 `Cache-Control`，如 60 秒） |
 | 刚提审的新版本还没上架，用户已收到强更弹窗但商店里没有“更新”按钮 | 过早把后台 `latest_version` / `min_supported_version` 改成了未过审的新版本 | **铁律**：一定要等商店正式审核通过且全量可见（通常放量后观察 10–30 分钟）再调高后台强更门槛 |

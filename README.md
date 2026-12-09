@@ -10,7 +10,7 @@
    - 强更只认本次实时拉取成功的结果（断网冷启动不锁死用户）
    - 商店更新永远优先于 OTA 热更新
    - 仅在安全落脚页展示，绝不打断编辑/录制/支付等核心任务
-3. **落地热更新安全护栏（React Native / Expo）**：接入 `runtimeVersion` 原生指纹对齐防闪退、启动零阻塞、保护态守卫（`hasProtectedWork`）、长按版本号排查补丁 ID、本地 QA 样式预览（零泄露到正式包）。
+3. **落地热更新安全护栏（React Native / Expo）**：接入 `runtimeVersion` 原生指纹对齐防闪退、启动零阻塞且不重复检查、保护态守卫（`hasProtectedWork`）、紧急补丁标记、灰度放量与回滚命令、长按版本号排查补丁 ID、本地 QA 样式预览（零泄露到正式包）。
 4. **附带真机端到端验收清单与排错速查**：覆盖 iOS `SceneDelegate` 重启白屏、内置包时间戳顺序、提前调高未过审版本锁死用户等常见暗坑。
 
 ## 目录结构
@@ -66,7 +66,7 @@ npx skills add yomage-ai/app-ota-and-force-update-skill
 ## 合规声明
 
 本 Skill 倡导在应用商店规则框架内规范开发：
-- 热更新仅用于跨端框架（如 React Native / Expo）合规的 JS 层 Bug 修复、文案与常规体验迭代；
+- 热更新仅用于跨端框架（如 React Native / Expo）合规的 JS 层 Bug 修复、文案与常规体验迭代（依据 App Review Guidelines 2.5.2 与 Apple 开发者协议中关于解释型代码的条款）；
 - **严禁**用于审核期隐藏违规功能或绕过平台审核政策；
 - 任何涉及原生代码、系统权限或底层能力的改动必须按正常流程提交应用商店审核。
 

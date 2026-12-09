@@ -26,17 +26,19 @@ description: >-
 
 1. **客户端技术栈**：
    - **React Native / Expo**：同时支持 **商店强更** + **JS 层热更新（OTA）**。
-   - **纯原生 Swift / UIKit / SwiftUI 或 Kotlin / Jetpack Compose**：支持 **商店强更**；**严禁**尝试动态下发可执行原生代码（直接触发 App Store Review Guidelines 2.5.2 拒审/封号红线），如需动态调整内容应走远程配置或 Server-Driven UI。
+   - **纯原生 Swift / UIKit / SwiftUI 或 Kotlin / Jetpack Compose**：支持 **商店强更**；**严禁**尝试动态下发可执行原生代码（违反 App Review Guidelines 2.5.2，有拒审或下架风险），如需动态调整内容应走远程配置或 Server-Driven UI。
    - **Flutter**：支持 **商店强更**；如确需热更须评估合规补丁方案，默认先落地商店版本管理。
 2. **后端 / 配置托管条件**：
    - 已有自建后端 API，还是纯客户端 App（可用 Cloudflare R2 / OSS / Supabase / GitHub Pages 托管一个轻量的静态 JSON 即可实现强更）？
+   - 纯客户端 iOS App 连静态 JSON 都不想托管时，可只做「推荐更新」：直接查苹果公开的 iTunes Lookup 接口拿商店最新版本。它有缓存延迟、表达不了最低支持版本，**不能用来做强制更新**，细节见 [references/version-policy-schema.md](references/version-policy-schema.md) 第 5 节。
 3. **热更新托管选型（仅 RN / Expo）**：
    - **个人起步 / 快速上线（默认推荐）**：使用 **Expo EAS Update**，零运维 10 分钟跑通，先专注把客户端护栏做稳。
    - **多 App 矩阵 / 成本敏感 / 完全自主可控（进阶）**：按 `expo-updates` 开放协议自建 Manifest 服务端 + 对象存储 + 代码签名证书。
 
 > **合规红线（向用户明确说明并严格遵守）**：
 > - 热更新仅用于修复线上 Bug、优化 UI 文案与常规体验迭代；
-> - **绝对禁止**用于“审核期间隐藏功能、过审后通过热更新切出违规/未审核心功能”，这会触发苹果审核严重处罚。
+> - **绝对禁止**用于“审核期间隐藏功能、过审后通过热更新切出违规/未审核心功能”，有拒审或下架风险。
+> - 依据：App Review Guidelines 2.5.2 禁止下载可执行代码；JS 热更新能用，是因为 Apple 开发者协议（Apple Developer Program License Agreement）允许下载**解释型代码**，前提是不改变 App 已提审的主要用途、不做应用商店、不绕过系统签名与沙盒等安全机制。
 
 ---
 
@@ -83,22 +85,35 @@ description: >-
 - **工程落地要求**：
   - 明确配置 `runtimeVersion`（固定按原生兼容代际递增，如 `"2.1"`，或使用原生指纹策略 `@expo/fingerprint`）；
   - 只要触碰上述原生边界，**必须提升 `runtimeVersion` 并重新提审商店包**；旧 `runtimeVersion` 的热更通道继续只服务旧包，互不串扰；
-  - 强烈建议在项目中加一条 `release:check` 脚本，在发补丁前通过原生指纹自动校验“本次改动是否只动了 JS 层”，**用机器判定代替人工凭感觉猜**。
+  - 强烈建议在项目中加一条 `release:check` 脚本，在发补丁前通过原生指纹自动校验“本次改动是否只动了 JS 层”，**用机器判定代替人工凭感觉猜**。可用命令：
+    - 自建或任意项目：`npx @expo/fingerprint .` 生成当前指纹，与上一次提审包记录的指纹比较；
+    - EAS 项目：`eas fingerprint:generate -p ios` 生成，`eas fingerprint:compare --build-id <线上包的构建 ID>` 与线上包对比。
 
 ### 2.2 静默拉取与“零打扰”生效编排
 推荐采用稳健的生命周期策略（不要让 `expo-updates` 在冷启动白屏死等下载）：
+- **关掉自带的启动检查，由代码统一调度**：`app.json` 的 `updates` 里设 `"checkAutomatically": "ON_ERROR_RECOVERY"`（只在上次启动崩溃需要恢复时自动检查）。默认值 `ON_LOAD` 会在每次启动自动检查，再加上下面的手动检查就会重复请求、互相抢着下载；
+- **开发环境保护**：所有 `Updates.checkForUpdateAsync()` / `fetchUpdateAsync()` / `reloadAsync()` 调用前先判断 `Updates.isEnabled`（开发模式和 Expo Go 里为 `false`，直接调用会报错）；
 - **启动不阻塞**：`fallbackToCacheTimeout: 0`（不拖慢首屏启动），在应用启动约 `1.5s` 后后台静默检查更新；
 - **回前台节流**：从后台切回前台时做节流（如 `15 分钟`内只查一次），避免用户频繁切 App 产生大量无效请求；
 - **保护态守卫（`hasProtectedWork`）**：客户端必须维护一个保护态判断（例如存在未保存草稿、正在录制/播放/训练/支付中）；**只要处于保护态，严禁自动重启或弹紧急重启窗**；
 - **分级生效**：
   - **常规补丁**：静默下载到本地，等用户**下次自然冷启动**生效，或在应用退至后台较长时间（如 `≥ 30 分钟`）重新回到安全页且无保护态任务时再平滑重启生效；
   - **紧急止损补丁**（如修复严重线上 Bug）：下载完成后，在用户处于安全落脚页且无保护态任务时，弹出清晰克制的提示框（「发现重要修复，重启即可生效」→「稍后 / 立即重启」）。
+  - **客户端怎么知道补丁是紧急的**（必须事先定好，不要让 App 猜）：
+    - 自建 Manifest 服务：发布紧急补丁时在 manifest 的 `metadata` 里写一个约定字段（如 `"forceReload": "true"`），客户端从 `checkForUpdateAsync()` / `fetchUpdateAsync()` 返回的 `manifest.metadata` 读取；
+    - EAS Update：`eas update` 没有写自定义 manifest `metadata` 的参数（按 eas-cli 16.28 核对），改为在版本策略 JSON 里列出紧急补丁 ID（见 [references/version-policy-schema.md](references/version-policy-schema.md) 的 `ota_urgent_update_ids`），客户端拿已下载补丁的 `manifest.id` 去比对。不要把紧急标记写进 `app.config` 的 `extra`：使用原生指纹策略时这会改变 `runtimeVersion`，补丁反而发不到旧包。
 
 ### 2.3 面向用户的细节与排错设计
 1. **版本号诚实展示**：关于页主版本号行**永远展示真实已安装的原生版本号与构建号**（如 `2.1 (18)`），绝不被 OTA JS 版本伪造。
 2. **隐藏补丁号，长按可查**：不要把晦涩的 OTA 补丁哈希常驻堆在界面上吓唬普通用户；改为**长按版本号临时切换显示短补丁 ID（如 `#a1b2c3d4` 或「内置版本」）**，方便测试和客服排查。
 3. **手动检查用轻反馈**：点击版本号手动检查更新时，如果结果为「已是最新版本」或「检查失败，请检查网络」，直接在版本号位置做 2 秒轻量内联提示并自动恢复，**不要弹沉重的系统 Alert 打断用户**；所有用户可见文案**严禁出现 `runtimeVersion`、`channel`、`manifest` 等工程术语**。
-4. **通道隔离（`staging` vs `production`）**：任何补丁必须先发到 `staging`（或 `preview`）通道，在真机测试包上验证无闪退、功能正常后，再将**同一份已验证资产**提升至 `production`（支持灰度放量更佳，例如 10% → 50% → 100%）。
+4. **通道隔离（`staging` vs `production`）**：任何补丁必须先发到 `staging`（或 `preview`）通道，在真机测试包上验证无闪退、功能正常后，再将**同一份已验证资产**提升至 `production`（支持灰度放量更佳，例如 10% → 50% → 100%）。EAS 常用命令：
+   - 把 staging 验证过的那组补丁原样发到正式分支：`eas update:republish --group <补丁组 ID> --destination-branch production --rollout-percentage 10`；
+   - 扩大灰度：`eas update:edit <补丁组 ID> --rollout-percentage 50`；
+   - 灰度中发现问题，撤回灰度：`eas update:revert-update-rollout --group <补丁组 ID>`；
+   - 已全量后回滚到上一组正常补丁：`eas update:republish --group <上一组正常补丁的 ID> --destination-branch production`；回到安装包内置版本：`eas update:roll-back-to-embedded --branch production --runtime-version <版本>`；
+   - 自建 Manifest 服务需要自己提供同等的「推生产 / 灰度 / 回滚」能力，并在上线前演练一次；
+   - 以上命令按 eas-cli 16.28 核对，执行前用 `eas <命令> --help` 确认当前版本的参数。
 
 ### 2.4 iOS 与打包常见暗坑自查
 - **iOS `SceneDelegate` 重启白屏坑**：若 iOS 工程采用 `SceneDelegate`，确保主 `window` 正确关联到 `appDelegate.window`，否则调用 `Updates.reloadAsync()` 重启时可能出现白屏。
@@ -130,7 +145,7 @@ description: >-
    - 实现配置拉取、缓存回退、安全页守卫与强更/可选更新弹窗 UI；
    - 核实版本号读取来自原生二进制接口而非 JS 配置。
 3. **再落热更新与安全护栏（若为 RN / Expo）**：
-   - 配置 `runtimeVersion`、更新源与通道（`staging` / `production`）；
+   - 配置 `runtimeVersion`、更新源与通道（`staging` / `production`），`checkAutomatically` 设为 `ON_ERROR_RECOVERY`，并定好紧急补丁的标记方式；
    - 实现启动延迟检查、前台节流、保护态守卫（`hasProtectedWork`）、安全页重启策略；
    - 改造关于页版本号（原生版本展示 + 点击手动轻检查 + 长按看补丁号）；
    - 增加发版前原生指纹检查脚本（判断可热更 vs 必须提审）。
