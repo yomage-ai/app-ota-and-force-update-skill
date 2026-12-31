@@ -85,8 +85,11 @@
 | `min_supported_version` | `string` | 允许继续使用的最低原生版本号；低于此版本的客户端一律触发**强制更新** |
 | `force_update` | `boolean` | 紧急开关：设为 `true` 时，所有低于 `latest_version` 的旧版一律按强更处理（用于线上严重兼容性止损） |
 | `store_url` | `string` | 对应平台的商店升级链接（客户端须校验平台官方商店域名/scheme 及目标 App 身份，绝不放行任意 `https:` 地址） |
-| `release_notes` | `Record<locale, string>` | 按语言分发的更新说明；当前语言缺失时回退英文或默认文案，允许为空字符串 |
-| `ota_urgent_update_ids` | `string[]`（可选） | 仅 RN / Expo 且用 EAS Update 时需要：列出要按「紧急止损补丁」处理的热更补丁 ID（取 `eas update --json` 输出里对应平台的 update ID）。自建 Manifest 服务可改用 manifest `metadata` 标记 |
+| `release_notes` | `Record<locale, string>` | 按语言分发的更新说明；当前语言缺失时回退英文，再缺失显示 App 内置通用文案，允许为空字符串 |
+| `min_os_version` | `string`（可选） | 最新商店版本要求的最低系统：iOS 填系统版本（如 `"17.0"`），Android 填 API 级别（如 `"26"`）。**新版本提高系统要求时必须填**，否则系统太旧的用户会被强更弹窗锁住，商店里却装不上。**只对已内置这项检查的 App 版本有效**，见下方说明 |
+| `ota_urgent_update_ids` | `string[]`（可选） | 仅 RN / Expo 且用 EAS Update 时需要：列出要按「紧急止损补丁」处理的热更补丁 ID（取**生产通道那次发布**的 `--json` 输出里对应平台的 update ID；从 `staging` 用 `eas update:republish` 推到生产会生成新 ID，不能沿用测试时的 ID）。自建 Manifest 服务可改用 manifest `metadata` 标记 |
+
+> **提高最低系统要求前先看这里**：已经发布、没有内置 `min_os_version` 检查的旧版本会忽略这个字段，照样触发强更。只要还有这样的旧版本在用，就不要开 `force_update`，也不要把 `min_supported_version` 调到它们之上。确需强更时，由动态接口按客户端系统版本返回不同策略；静态 JSON 做不到区分。
 
 客户端遇到未知字段直接忽略，缺少可选字段按空值处理，确保协议向前演进不破坏旧版本。
 
@@ -97,6 +100,16 @@
 ```ts
 type PolicySource = 'none' | 'cache' | 'live';
 type StorePlatform = 'ios' | 'android';
+
+interface PlatformPolicy {
+  latest_version: string;
+  min_supported_version?: string | null;
+  force_update?: boolean;
+  store_url: string;
+  release_notes?: string | Record<string, string>; // 字符串仅为兼容老接口
+  min_os_version?: string | null;
+  ota_urgent_update_ids?: string[];
+}
 
 interface AndroidStoreRule {
   host: string;                 // 允许的第三方商店域名，如 "app.mi.com"
@@ -122,19 +135,17 @@ const SEMVER_CORE_RE = /^\d+(?:\.\d+)*$/;
 
 function parseSemver(raw: unknown): number[] | null {
   if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const core = trimmed.replace(/^v/i, '').split(/[-+]/, 1)[0];
+  const core = raw.trim().replace(/^v/i, '').split(/[-+]/, 1)[0];
   if (!SEMVER_CORE_RE.test(core)) return null;
-  const parts = core.split('.').map((part) => Number.parseInt(part, 10));
-  return parts.every((n) => Number.isFinite(n) && n >= 0) ? parts : null;
+  const parts = core.split('.').map(Number);
+  return parts.every(Number.isSafeInteger) ? parts : null;
 }
 
 function compareSemver(a: string, b: string): number {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
   if (!pa || !pb) return 0;
-  const len = Math.max(pa.length, pb.length, 3);
+  const len = Math.max(pa.length, pb.length);
   for (let i = 0; i < len; i += 1) {
     const x = pa[i] ?? 0;
     const y = pb[i] ?? 0;
@@ -143,132 +154,147 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-function isValidStoreUrl(rawUrl: unknown, identity: StoreIdentity): boolean {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
-  const trimmed = rawUrl.trim();
-  // 注：部分旧版裸 React Native 的 URL polyfill 仅解析 http(s) 的 hostname/pathname，
-  // 对 itms-apps:// 或 market:// 做兼容性正则兜底可避免被误判拒绝
-  const customScheme = trimmed.match(/^(itms-apps|market):\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?/i);
-  let protocol: string;
-  let host: string;
-  let pathname: string;
-  let searchParams: URLSearchParams;
-  if (customScheme) {
-    protocol = `${customScheme[1].toLowerCase()}:`;
-    host = customScheme[2].toLowerCase();
-    pathname = customScheme[3] || '';
-    searchParams = new URLSearchParams(customScheme[4] || '');
-  } else {
-    let parsed: URL;
-    try {
-      parsed = new URL(trimmed);
-    } catch {
-      return false;
-    }
-    protocol = parsed.protocol.toLowerCase();
-    host = parsed.hostname.toLowerCase();
-    pathname = parsed.pathname;
-    searchParams = parsed.searchParams;
+// 依次尝试：完全匹配 → 中文简繁 → 同语言 → 英文；都没有时返回空串，由弹窗显示内置通用文案
+function resolveLocalizedNotes(notes: unknown, locale: string): string {
+  if (typeof notes === 'string') return notes;
+  if (!notes || typeof notes !== 'object') return '';
+  const table = notes as Record<string, unknown>;
+  const keys = Object.keys(table);
+  const wanted = locale.toLowerCase().replace(/_/g, '-');
+  const language = wanted.split('-')[0];
+  const chinese = /-(?:hant|tw|hk|mo)\b/.test(wanted) ? 'zh-Hant' : 'zh-Hans';
+  const candidates = [
+    keys.find((key) => key.toLowerCase() === wanted),
+    language === 'zh' ? chinese : undefined,
+    keys.find((key) => key.toLowerCase().split('-')[0] === language),
+    'en',
+  ];
+  for (const key of candidates) {
+    const text = key ? table[key] : undefined;
+    if (typeof text === 'string' && text.trim()) return text;
   }
+  return '';
+}
+
+// 不使用全局 URL：React Native 自带实现在旧版会直接抛错，在新版会把
+// https://evil.com/a@apps.apple.com/... 的域名误读成 apps.apple.com，导致校验被绕过
+function parseStoreUrl(raw: string): { scheme: string; host: string; path: string; query: string } | null {
+  const matched = raw.match(/^(https|itms-apps|market):\/\/([a-z0-9.-]+)(\/[^?#\s\\]*)?(?:\?([^#\s\\]*))?(?:#[^\s\\]*)?$/i);
+  if (!matched) return null; // 带账号、端口、反斜杠或空白的链接一律拒绝
+  const path = matched[3] ?? '';
+  if (/\/(?:\.|%2e){1,2}(?:\/|$)/i.test(path)) return null; // 拒绝 ./ 与 ../
+  return { scheme: matched[1].toLowerCase(), host: matched[2].toLowerCase(), path, query: matched[4] ?? '' };
+}
+
+// 参数名也要先解码再比较（%69d 就是 id）；参数缺失、重复或编码损坏时返回 null
+function getSingleQueryParam(query: string, name: string): string | null {
+  try {
+    const values = query
+      .split('&')
+      .map((pair) => pair.split('='))
+      .filter(([key]) => decodeURIComponent(key) === name)
+      .map(([, ...rest]) => decodeURIComponent(rest.join('=')));
+    return values.length === 1 ? values[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+// 只有这三种写法表示“没填”；false、0 等类型错误必须当成错配处理，不能当成没填
+function isUnset(value: unknown): boolean {
+  return value === undefined || value === null || value === '';
+}
+
+function isValidStoreUrl(rawUrl: unknown, identity: StoreIdentity): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const url = parseStoreUrl(rawUrl.trim());
+  if (!url) return false;
 
   if (identity.platform === 'ios') {
-    if (protocol !== 'https:' && protocol !== 'itms-apps:') return false;
-    if (host !== 'apps.apple.com' && host !== 'itunes.apple.com') return false;
+    if (url.scheme !== 'https' && url.scheme !== 'itms-apps') return false;
+    if (url.host !== 'apps.apple.com' && url.host !== 'itunes.apple.com') return false;
     if (!identity.iosAppId || !/^\d+$/.test(identity.iosAppId)) return false;
-    return new RegExp(`/id${identity.iosAppId}(?:$|/)`).test(pathname);
+    // 只认 App 详情页：/app/id123、/cn/app/id123、/cn/app/名称/id123；开发者页等其他页面不能更新
+    return new RegExp(`^/(?:[a-z]{2}/)?app/(?:(?!id\\d+/)[^/]+/)?id${identity.iosAppId}/?$`, 'i').test(url.path);
   }
 
-  if (identity.platform === 'android') {
-    if (!identity.androidPackage) return false;
-    if (protocol === 'market:') {
-      return host === 'details' && searchParams.get('id') === identity.androidPackage;
-    }
-    if (protocol === 'https:') {
-      if (host === 'play.google.com') {
-        return pathname === '/store/apps/details' && searchParams.get('id') === identity.androidPackage;
-      }
-      // 第三方安卓商店必须按显式链接结构提取包名并做精确相等校验；无法可靠提取的一律拒绝，严禁使用字符串 includes
-      const rules = identity.extraAndroidStoreRules ?? [];
-      return rules.some((rule) => {
-        if (rule.host.toLowerCase() !== host) return false;
-        if (rule.pathPrefix && !pathname.startsWith(rule.pathPrefix)) return false;
-        if (rule.packageQueryParam) {
-          return searchParams.get(rule.packageQueryParam) === identity.androidPackage;
-        }
-        if (rule.packagePathPattern) {
-          const matched = pathname.match(rule.packagePathPattern);
-          return matched?.[1] === identity.androidPackage;
-        }
-        return false;
-      });
-    }
+  const expectedPackage = identity.androidPackage;
+  if (!expectedPackage) return false;
+  if (url.scheme === 'market') {
+    return url.host === 'details' && getSingleQueryParam(url.query, 'id') === expectedPackage;
   }
-  return false;
+  if (url.scheme !== 'https') return false;
+  if (url.host === 'play.google.com') {
+    return url.path === '/store/apps/details' && getSingleQueryParam(url.query, 'id') === expectedPackage;
+  }
+  // 第三方安卓商店必须按显式链接结构提取包名并做精确相等校验；无法可靠提取的一律拒绝，严禁使用字符串 includes
+  return (identity.extraAndroidStoreRules ?? []).some((rule) => {
+    if (rule.host.toLowerCase() !== url.host) return false;
+    if (rule.pathPrefix && !url.path.startsWith(rule.pathPrefix)) return false;
+    if (rule.packageQueryParam) return getSingleQueryParam(url.query, rule.packageQueryParam) === expectedPackage;
+    if (rule.packagePathPattern) return url.path.match(rule.packagePathPattern)?.[1] === expectedPackage;
+    return false;
+  });
 }
 
 function evaluateStoreUpdate(params: {
   installedNativeVersion: string;      // 必须来自原生二进制，绝非 JS bundle 版本
+  installedOsVersion?: string;         // iOS 传系统版本（"17.2"），Android 传 API 级别字符串（"34"；React Native 的 Platform.Version 是数字，须先 String()）
   remotePolicy: PlatformPolicy | null;
   policyAppId?: string;                // 若策略外层含 app 字段，传入此处做跨 App 校验
   identity: StoreIdentity;
   policySource: PolicySource;          // live：最近一次实时核对成功；失败时须降回 cache
   dismissedVersion: string | null;     // 用户点击“稍后再说”时记录的 latest_version
+  locale?: string;                     // 当前界面语言，如 "zh-Hans"；不传按英文
 }): UpdatePromptAction {
-  const { installedNativeVersion, remotePolicy, policyAppId, identity, policySource, dismissedVersion } = params;
+  const { installedNativeVersion, installedOsVersion, remotePolicy, policyAppId, identity, policySource, dismissedVersion, locale = 'en' } = params;
+  const none: UpdatePromptAction = { kind: 'none' };
 
   // 0. 身份、类型与目标版本合法性前置校验（任一异常直接返回 none，绝不锁死用户）
-  if (policyAppId !== undefined && identity.appId && policyAppId !== identity.appId) {
-    return { kind: 'none' };
-  }
-  if (!remotePolicy || typeof remotePolicy !== 'object') return { kind: 'none' };
-  if (!parseSemver(installedNativeVersion)) return { kind: 'none' };
-  if (!parseSemver(remotePolicy.latest_version)) return { kind: 'none' };
-  if (!isValidStoreUrl(remotePolicy.store_url, identity)) return { kind: 'none' };
+  if (policyAppId !== undefined && identity.appId && policyAppId !== identity.appId) return none;
+  if (!remotePolicy || typeof remotePolicy !== 'object') return none;
+  if (!parseSemver(installedNativeVersion) || !parseSemver(remotePolicy.latest_version)) return none;
+  if (!isValidStoreUrl(remotePolicy.store_url, identity)) return none;
 
   const latestVersion = remotePolicy.latest_version.trim();
-  const hasMinVersion = typeof remotePolicy.min_supported_version === 'string' && remotePolicy.min_supported_version.trim() !== '';
-  if (remotePolicy.min_supported_version !== undefined && remotePolicy.min_supported_version !== '' && !parseSemver(remotePolicy.min_supported_version)) {
-    return { kind: 'none' };
-  }
-  // 关键防错配：若后台误填 min_supported_version > latest_version（商店根本没有满足最低要求的版本），严禁强更锁死用户
-  if (hasMinVersion && compareSemver(remotePolicy.min_supported_version!, latestVersion) > 0) {
-    return { kind: 'none' };
-  }
-
-  const belowLatest = compareSemver(installedNativeVersion, latestVersion) < 0;
   // 没有真实可升级的更高商店版本时，绝不弹出更新或强更
-  if (!belowLatest) return { kind: 'none' };
+  if (compareSemver(installedNativeVersion, latestVersion) >= 0) return none;
 
-  const belowMin = hasMinVersion && compareSemver(installedNativeVersion, remotePolicy.min_supported_version!) < 0;
-  const forceFlag = remotePolicy.force_update === true;
-
-  // 1. 强更判定：仅在实时核对成功（live）且商店确有新版可升时生效；断网或同步失败降回 cache 后暂停强更
-  // （注：非 live 时落入下方 optional 属于有意设计——不锁死用户，但允许在未忽略过该版本时温和提示；如希望离线完全静默，可同样限制 optional 仅在 live 弹出）
-  if (policySource === 'live' && (belowMin || forceFlag)) {
-    return {
-      kind: 'force',
-      latestVersion,
-      storeUrl: remotePolicy.store_url.trim(),
-      notes: resolveLocalizedNotes(remotePolicy.release_notes),
-    };
+  // 新版本要求的系统高于本机时，商店里装不上，提示只会把用户困住；填了要求却读不到系统版本也按装不上处理
+  if (!isUnset(remotePolicy.min_os_version)) {
+    const minOsVersion = remotePolicy.min_os_version as string;
+    if (!installedOsVersion || !parseSemver(installedOsVersion) || !parseSemver(minOsVersion)) return none;
+    if (compareSemver(installedOsVersion, minOsVersion) < 0) return none;
   }
 
-  // 2. 可选更新判定：若用户已忽略过该版本，则不再反复弹出
-  if (dismissedVersion !== latestVersion) {
-    return {
-      kind: 'optional',
-      latestVersion,
-      storeUrl: remotePolicy.store_url.trim(),
-      notes: resolveLocalizedNotes(remotePolicy.release_notes),
-    };
+  const minVersion = isUnset(remotePolicy.min_supported_version) ? null : (remotePolicy.min_supported_version as string);
+  // 关键防错配：格式非法，或后台误填 min_supported_version > latest_version（商店没有满足要求的版本）时不弹窗
+  if (minVersion !== null && (!parseSemver(minVersion) || compareSemver(minVersion, latestVersion) > 0)) return none;
+
+  const belowMin = minVersion !== null && compareSemver(installedNativeVersion, minVersion) < 0;
+  const prompt = {
+    latestVersion,
+    storeUrl: remotePolicy.store_url.trim(),
+    notes: resolveLocalizedNotes(remotePolicy.release_notes, locale),
+  };
+
+  // 1. 强更判定：仅在实时核对成功（live）时生效；断网或同步失败降回 cache 后暂停强更
+  // （注：非 live 时落入下方 optional 属于有意设计——不锁死用户，但允许温和提示；如希望离线完全静默，可同样限制 optional 仅在 live 弹出）
+  if (policySource === 'live' && (belowMin || remotePolicy.force_update === true)) {
+    return { kind: 'force', ...prompt };
   }
 
-  return { kind: 'none' };
+  // 2. 可选更新判定：只有比用户忽略过的版本更高才再次弹出（后台把版本号改低或改写法都不重复打扰）
+  const alreadyDismissed = dismissedVersion !== null
+    && parseSemver(dismissedVersion) !== null
+    && compareSemver(latestVersion, dismissedVersion) <= 0;
+  return alreadyDismissed ? none : { kind: 'optional', ...prompt };
 }
 ```
 
 ### 缓存与回滚兼容要点
 - **启动与手动重查走全量**：如果使用动态接口，冷启动和手动重查默认拉全量策略，避免因历史缓存过旧而漏掉后台删除或回退的变更；
+- **什么才算 `live`**：本次请求真正到达服务器，并且返回了结构合法的 `200`，或对本地快照的 `304 Not Modified`。请求必须绕过系统的本地 HTTP 缓存，否则断网时旧缓存会被当成实时结果；返回 HTML 登录页、JSON 损坏、`schema_version` 不支持都算失败；
 - **同步失败即时降级**：当网络超时、断网或返回异常时，把 `policySource` 从 `'live'` 降回 `'cache'`（有缓存）或 `'none'`（无缓存）；
 - **缓存格式向后兼容**：热更新升级时如果调整本地缓存结构，保留对旧字段的读写兼容，防止回滚到旧版内置包后读不到版本策略。
 
@@ -289,9 +315,12 @@ function evaluateStoreUpdate(params: {
 
 ## 4. 商店跳转链接建议
 
+- 直接调用打开链接并捕获失败，再走回退地址；不要先用 `canOpenURL` 判断（iOS 未在 `LSApplicationQueriesSchemes` 登记、Android 11+ 未声明 `<queries>` 时会误报打不开）。
 - **iOS**：优先尝试 `itms-apps://apps.apple.com/app/id<APP_ID>`，失败回退 `https://apps.apple.com/app/id<APP_ID>`。
 - **Android**：优先尝试 `market://details?id=<PACKAGE_NAME>`，失败回退 `https://play.google.com/store/apps/details?id=<PACKAGE_NAME>`。
-- **强更弹窗返回态**：用户点击「前往更新」切出到商店后，若未更新直接切回 App，强更弹窗必须依然保持锁定状态，直到用户真正安装新版本。
+- **Google Play 渠道（可选）**：可用官方 In-App Updates 承接更新界面，它会按当前用户查询是否真有可安装的版本，比后台填写的 `latest_version` 更准；用户仍可取消，且第三方商店或侧载安装的包不可用，因此保留上面的判定与链接回退。
+- **强更弹窗返回态**：用户点击「前往更新」切出到商店后，若未更新直接切回 App，强更弹窗保持锁定，并**立即重新核对一次，不受前台节流限制**（请求设短超时）。核对期间不解锁；只有这次核对明确失败（`source` 降回 `cache`）或后台撤销强更，才改为可关闭。
+- **强更不是安全边界**：断网即可绕过。旧版本若会写坏数据或接口已不兼容，服务端必须同时拒绝旧版本请求。
 
 ---
 
@@ -303,7 +332,7 @@ function evaluateStoreUpdate(params: {
 GET https://itunes.apple.com/lookup?bundleId=<BUNDLE_ID>&country=<两位国家码，如 cn / us>
 ```
 
-- 读 `results[0].version` 作为 `latest_version`，`results[0].trackViewUrl` 作为 `store_url`，`results[0].releaseNotes` 作为更新说明；`resultCount` 为 0 时当作没有新版本。
+- 读 `results[0].version` 作为 `latest_version`，`results[0].trackViewUrl` 作为 `store_url`，`results[0].minimumOsVersion` 作为 `min_os_version`，`results[0].releaseNotes` 作为更新说明；`resultCount` 为 0 时当作没有新版本。
 - **必须带 `country`**：App 没在美区上架时不带会查不到；按用户设备地区或主要销售地区传入。
 - **有缓存延迟**：新版过审上架后，接口可能延迟数小时才返回新版本号，不能当实时数据。
 - **只能做推荐更新**：接口没有「最低支持版本」，所以**不能用它触发强制更新**；需要强更时仍应托管第 1 节的标准 JSON。

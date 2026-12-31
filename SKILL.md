@@ -33,7 +33,7 @@ description: >-
 
 1. **客户端技术栈**：
    - **React Native / Expo**：支持 **商店强更** + 在合规边界内的 **JS 层热更新（OTA）**。
-   - **纯原生 Swift / UIKit / SwiftUI 或 Kotlin / Jetpack Compose**：支持 **商店强更**；**严禁**尝试动态下发可执行原生代码（违反 App Review Guidelines 2.5.2，有拒审或下架风险），如需动态调整内容与入口开关应走远程配置或 Server-Driven UI。
+   - **纯原生 Swift / UIKit / SwiftUI 或 Kotlin / Jetpack Compose**：支持 **商店强更**；**严禁**尝试动态下发可执行原生代码（iOS 违反 App Review Guidelines 2.5.2；Google Play 禁止从 Play 以外下载 dex / JAR / .so，也禁止 App 绕过 Play 自我更新），有拒审或下架风险，如需动态调整内容与入口开关应走远程配置或 Server-Driven UI。
    - **Flutter**：支持 **商店强更**；如确需热更须单独评估合规补丁方案，默认先落地商店版本管理。
 2. **版本策略配置托管方式**：
    - **独立静态 JSON（最简入门）**：无自建后端时，可将一份静态版本策略 JSON 托管在 Cloudflare R2 / OSS / S3 / Supabase / GitHub Pages。
@@ -53,6 +53,8 @@ description: >-
 | **Apple Developer Program License Agreement 3.3.1(B)** | 有条件允许下载**解释型代码**（如 JS），前提是：① 不引入与原有用途和宣传不符的功能、不改变 App 主要用途；② 不绕过代码签名、沙盒等系统安全机制；③ 不借此为其他 App 开设应用商店 |
 | **App Store Review Guidelines 2.5.19** | 禁止在安装包中**故意隐藏、休眠或未披露**功能（例如提前写进包里、送审时藏起入口、过审后通过远程开关打开）——哪怕一行热更代码都没下发，同样可能导致 App 下架甚至开发者账号被终止 |
 
+> **Google Play 同样有边界**：Play 允许解释型代码（如 JS）在运行时加载，但下发内容不得违反 Play 政策；通过 Play 分发的 App 只能跳 Play 更新，不能自行下载安装 APK。
+
 > **灰区与风险声明**：苹果官方条款并未对“所有 Bug 修复走热更新”给予书面豁免。本 Skill 中的“🟢 可考虑热更”只代表**对照官方条款后相对低风险的自查边界**，不代表 100% 零风险；遇到拿不准的改动，一律保守走商店提审。完整绿 / 黄 / 红分级与「保存稿子」三情景对照见 [references/ota-decision-and-qa-checklist.md](references/ota-decision-and-qa-checklist.md)。
 
 ---
@@ -63,20 +65,21 @@ description: >-
 
 ### 1.1 架构设计要点
 1. **拉取与缓存策略**：
-   - 冷启动后异步拉取（不阻塞首屏渲染），启动与用户手动重查默认拉**全量**策略；切回前台按合理间隔（推荐起始值如 15–30 分钟，按需调整）静默刷新；
+   - 冷启动后异步拉取（不阻塞首屏渲染），启动与用户手动重查默认拉**全量**策略；切回前台按合理间隔（推荐起始值如 15–30 分钟，按需调整）静默刷新；强更弹窗正在显示时不节流，回前台立即核对，否则断网或撤销强更后用户仍被锁住；
    - 支持本地持久化缓存用于离线展示可选更新与兜底，但严格遵守下方铁律二；
    - 演进本地配置缓存结构时保持**向后兼容**（若发生 OTA 回滚到旧版内置包，旧代码仍须能读懂更新策略，不能因字段改名导致强更提示丢失）。
 2. **分级更新语义（两档区分）**：
-   - **可选更新（推荐更新）**：当 `installed_native_version < latest_version` 且 `>= min_supported_version` 时弹出，展示更新亮点，提供「立即更新」和「稍后再说」；用户关闭后本地记录已忽略的 `latest_version`，同一版本不再反复打扰，直到服务端发布更高版本号。
-   - **强制更新（硬底线）**：当 `installed_native_version < min_supported_version`（或 `force_update === true` 且 `< latest_version`）时弹出，**不提供关闭按钮，不允许点击遮罩或返回键跳过**，仅提供直跳应用商店的主按钮；用户切去商店未更新又切回 App 时，弹窗仍须保持锁定态。
+   - **可选更新（推荐更新）**：当 `installed_native_version < latest_version` 且 `>= min_supported_version` 时弹出，展示更新亮点，提供「立即更新」和「稍后再说」；用户关闭后本地记录已忽略的 `latest_version`，只有服务端版本**高于**已忽略版本才再次提示。
+   - **强制更新（硬底线）**：当 `installed_native_version < min_supported_version`（或 `force_update === true` 且 `< latest_version`）时弹出，**不提供关闭按钮，不允许点击遮罩或返回键跳过**，仅提供直跳应用商店的主按钮；用户切去商店未更新又切回 App 时，弹窗仍须保持锁定态（仅当回前台核对明确失败或后台撤销强更时才改为可关闭，见铁律二）。
+3. **强更不是安全边界**：断网即可绕过。旧版本会写坏数据或接口已不兼容时，服务端必须同时拒绝旧版本请求。
 
 ### 1.2 四条绝对不能踩的硬红线
 1. **铁律一：永远对比“已安装的原生二进制版本号”**
    - 必须从原生系统 API 读取（Expo 使用 `expo-application` 的 `nativeApplicationVersion`；iOS 原生读 `CFBundleShortVersionString`；Android 读 `versionName`）。
    - **严禁**读取打包在 JS Bundle 里的 `app.json` / `expoConfig.version`！否则一次热更新就会把客户端版本号“冒充”成新版本，彻底击穿强更机制。
 2. **铁律二：强更只认“实时核对成功且配置合法”的结果（防断网与错配锁死）**
-   - **防断网锁死**：绝不能在冷启动断网、拉取失败时拿历史本地缓存触发强更；强更必须基于本次运行实时核对成功的状态（`source === 'live'`），之后若前台核对失败须降回 `cache` 暂停强更。
-   - **防后台错配锁死**：触发强更前必须同时校验 ① `latest_version` 为非空合法语义化版本且**严格高于当前已安装版本**（确认商店确有新版可升）；② `min_supported_version` 不大于 `latest_version`（防止后台把最低版本误填高于最新版，把当前最新版用户锁死在无法更新的死循环里）；③ `force_update` 严格为布尔 `true`；④ `store_url` 属于本平台官方商店域名/scheme 且匹配**本 App 的商店 ID / 包名**（不放行任意 `https:` 链接）；⑤ 若策略包含 `app` 字段须与本 App 身份一致。任一项不合法一律安全降级为不弹窗。
+   - **防断网锁死**：绝不能在冷启动断网、拉取失败时拿历史本地缓存触发强更；强更必须基于本次运行实时核对成功的状态（`source === 'live'`，请求须绕过系统本地 HTTP 缓存，服务器返回 `304` 也算核对成功），之后若前台核对失败须降回 `cache` 暂停强更。
+   - **防后台错配锁死**：触发强更前必须同时校验 ① `latest_version` 为非空合法语义化版本且**严格高于当前已安装版本**（确认商店确有新版可升）；② `min_supported_version` 不大于 `latest_version`（防止后台把最低版本误填高于最新版，把当前最新版用户锁死在无法更新的死循环里）；③ 至少满足一个触发条件：已安装版本低于 `min_supported_version`，或 `force_update` 严格为布尔 `true`；④ `store_url` 属于本平台官方商店域名/scheme 且匹配**本 App 的商店 ID / 包名**（不放行任意 `https:` 链接；**不要用 React Native 自带的 `URL` 做这项校验**，它会误读 `https://evil.com/a@apps.apple.com/...` 的域名，直接用参考实现里的严格解析）；⑤ 若策略包含 `app` 字段须与本 App 身份一致；⑥ 若策略包含 `min_os_version`，本机系统须达到要求（否则商店里装不上新版本，强更等于锁死；没有内置这项检查的已发布旧版本不受保护，处理办法见字段说明）。任一项不合法一律安全降级为不弹窗。
 3. **铁律三：商店更新永远优先于热更新（OTA）**
    - 当同时检测到商店新版本（尤其是强更）和 OTA 补丁时，**优先处理商店更新**，不要在用户已经需要换原生大包时再弹热更提示或双弹冲突。
 4. **铁律四：只在安全落脚页弹出，绝不打断核心任务**
@@ -95,7 +98,7 @@ description: >-
 2. **技术门禁（再问能不能热更）**：是否触碰了任何原生边界——Swift/ObjC/Kotlin/Java 代码、含原生代码的依赖增删升级、系统权限声明（`Info.plist`/`AndroidManifest.xml`）、App 图标/启动图/URL Scheme/推送/内购原生配置、Expo SDK / RN 大版本升级、`app.config.js` 静态注入原生的配置或文件。只要触碰任意一项，必须重打原生包提审。
 
 **工程隔离与防回退要求**：
-- **新商店版本隔离 `runtimeVersion`**：建议每次发布新的商店版本（即使只含纯 JS 新功能）都使用独立的 `runtimeVersion`（例如「商店版本 + 修订号」`2.2.0-r1`，或配合 `@expo/fingerprint` 原生指纹策略），确保旧包热更通道与新包互不串扰；
+- **新商店版本隔离 `runtimeVersion`**：建议每次发布新的商店版本（即使只含纯 JS 新功能）都使用独立的 `runtimeVersion`（例如「商店版本 + 修订号」`2.2.0-r1`；若用 `fingerprint` 策略，确认没有配置跳过版本号，否则纯 JS 的新商店版本会与旧包共用同一个 `runtimeVersion`），确保旧包热更通道与新包互不串扰；
 - **机器指纹取代人工记忆**：在项目中增加发版前校验脚本（如 `release:check`），对比当前原生指纹与线上已归档包的基线指纹（可用 `npx @expo/fingerprint .` 或 `eas fingerprint:compare --build-id <线上包构建 ID>`）；
 - **发新商店包前防热修回退**：线上旧版本如果发过紧急热更补丁，下一次发新商店包前**必须验证这些热修改动已完整保留在新包里**，防止用户升级商店新版后老 Bug“复活”。保留合并历史的仓库可用 `git merge-base --is-ancestor` 自动化校验；使用 `cherry-pick` 或 `squash merge` 的仓库提交号会变化，不能只看 Git 祖先关系，应结合补丁 diff 比对与回归测试确认修复未丢失。
 
@@ -109,7 +112,7 @@ description: >-
   - **紧急止损补丁**：下载完成后，在用户处于安全落脚页且无保护态任务时，弹出清晰克制的提示框（「发现重要修复，重启即可生效」→「稍后 / 立即重启」）；
   - **紧急补丁标记方式（提前定好，不让 App 猜）**：
     - 自建 Manifest 服务：在 manifest `metadata` 写入约定字段（如 `"forceReload": "true"`）；
-    - EAS Update：`eas update` 无自定义 manifest `metadata` 参数（按 eas-cli 16.28 核对），改在版本策略 JSON 的 `ota_urgent_update_ids` 列出紧急补丁 ID，客户端用 `manifest.id` 比对。不要把紧急标记写进 `app.config` 的 `extra`（使用指纹策略时会改变 `runtimeVersion`）。
+    - EAS Update：`eas update` 无自定义 manifest `metadata` 参数，改在版本策略 JSON 的 `ota_urgent_update_ids` 列出紧急补丁 ID，客户端用 `manifest.id` 比对。`eas update:republish` 会生成**新的补丁 ID**，必须填推到生产那次输出的 ID，不能填 staging 测试时的 ID。不要把紧急标记写进 `app.config` 的 `extra`（使用指纹策略时会改变 `runtimeVersion`）。
   - **手动重启按钮的 UI 反馈契约**：Expo 官方 `Updates.reloadAsync()` 返回 `Promise<void>`。如果项目为了加入保护态检查而封装了重启函数（如 `tryReload()`），当因保护态或 OTA 未启用被拦截、或底层抛错时，**必须向 UI 返回明确状态并提示用户原因**，绝不能静默吞掉点击让「立即重启」像死按钮。
 
 ### 2.3 面向用户的细节、灰度分桶与排错设计
@@ -120,11 +123,7 @@ description: >-
    - 补丁必须先发 `staging`（或 `preview`）通道，真机验证通过后，再将**同一份已验证资产**提升至 `production`（支持按比例灰度更佳，如 10% → 50% → 100%）。
    - **灰度分桶键铁律（自建服务）**：必须按客户端随机生成的匿名 `device_id` 做稳定分桶，**切忌用“当前补丁号”分桶**（同一批新装设备的当前补丁号相同，会全部落进同一组导致灰度失效）；
    - **进阶可选（定向灰度验证）**：在正式全量放量前，支持按受控灰度分组或测试通道先行验证，确认稳定后再逐步扩大放量比例；
-   - EAS 常用命令（按 eas-cli 16.28 核对，执行前用 `eas <命令> --help` 确认当前版本参数）：
-     - 提升已验证补丁组至生产并灰度：`eas update:republish --group <补丁组 ID> --destination-branch production --rollout-percentage 10`
-     - 扩大灰度：`eas update:edit <补丁组 ID> --rollout-percentage 50`
-     - 灰度异常撤回：`eas update:revert-update-rollout --group <补丁组 ID>`
-     - 全量后回滚到上一组正常补丁：`eas update:republish --group <上一组正常补丁 ID> --destination-branch production`；回退内置包：`eas update:roll-back-to-embedded --branch production --runtime-version <版本>`。
+   - **原样推到生产的补丁必须用生产环境变量打包**：发布通道决定发给谁，构建环境决定哪些变量被打进 JS；用测试环境打包的补丁提升后，测试接口地址会跟着进生产。EAS 的发布、灰度、撤回和回滚命令见 [references/ota-decision-and-qa-checklist.md](references/ota-decision-and-qa-checklist.md)。
    - 自建 Manifest 服务需具备同等的“推生产 / 灰度 / 暂停（0%）/ 回滚”能力，且在上线前真实演练一次。
 
 ### 2.4 iOS 与打包常见暗坑自查
@@ -164,5 +163,5 @@ description: >-
    - 实现启动延迟检查、前台节流、覆盖草稿与交易的 `hasProtectedWork`、只认 `background` 计时的长后台重启策略、以及带明确 UI 反馈的手动重启封装；
    - 改造关于页版本号（原生版本展示 + 点击手动轻检查 + 长按看短补丁 ID）；
    - 增加发版前原生指纹校验与热修防回退检查流程。
-4. **补齐关键单元测试（按需接入进阶 QA 预览）**：覆盖版本比较边界、可选更新忽略记忆、断网冷启动防强更锁死、同步失败降级暂停强更、保护态拦截重启。
+4. **补齐关键单元测试（按需接入进阶 QA 预览）**：覆盖版本比较边界、可选更新忽略记忆、断网冷启动防强更锁死、系统版本过低防锁死、伪造商店链接拦截、同步失败降级暂停强更、保护态拦截重启。
 5. **输出三层真机验收清单**：对照 [references/ota-decision-and-qa-checklist.md](references/ota-decision-and-qa-checklist.md) 逐项列出「安装包内嵌配置 / 线上签名与资源哈希 / 真机冷启动运行态」的验证步骤，明确标注哪些已在本地测试通过、哪些仍需真机验证。

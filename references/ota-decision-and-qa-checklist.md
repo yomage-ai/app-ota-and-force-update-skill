@@ -47,6 +47,17 @@
 ```
 > 若使用 EAS Update，配合 `eas.json` 中各 build profile 的 `"channel": "staging"` / `"production"` 实现通道隔离；若采用本地 `expo prebuild` + Xcode/Gradle 构建或自建 Manifest 服务，记得在 `updates.requestHeaders` 中显式写入 `{ "expo-channel-name": "production" }`（或 `"staging"`），否则安装包 `Expo.plist` 缺少通道头会导致 `Updates.channel === null`；自建服务还需配置对应的 `codeSigningCertificate` 与 `codeSigningMetadata`。
 
+### EAS Update 发布与回滚命令
+
+2026-12 按官方文档核对，执行前用 `eas <命令> --help` 确认当前版本参数：
+
+- 首发到测试通道：`eas update --channel staging --environment production --message "<说明>"`。`--channel` 决定发给谁，`--environment` 决定哪些环境变量被打进 JS（SDK 55 起必填）。**之后要原样推到生产的补丁必须用生产环境变量打包**，否则测试接口地址会跟着进生产；此时测试包连的是生产后端，用专用测试账号验证。只在测试环境用、不推生产的补丁才用 `preview`
+- 提升已验证补丁组至生产并灰度：`eas update:republish --group <补丁组 ID> --destination-branch production --rollout-percentage 10`
+- 扩大灰度：`eas update:edit <补丁组 ID> --rollout-percentage 50`
+- 灰度异常撤回：`eas update:revert-update-rollout --group <补丁组 ID>`（会删除该灰度补丁组，先记下 ID 和提交号）
+- 灰度未结束时不能再发布或回滚：先撤回或放量到 100%；eas-cli 24.9.0 起也可在新命令后加 `--force-end-active-rollout` 直接替换，但只能换成全量发布或回滚，不能换成另一个灰度（不能同时带 `--rollout-percentage`）
+- 全量后回滚到上一组正常补丁：`eas update:republish --group <上一组正常补丁 ID> --destination-branch production`；回退内置包：`eas update:roll-back-to-embedded --branch production --runtime-version <版本>`。
+
 ---
 
 ## 2. 三层分离真机验收清单（上线前逐项打勾）
@@ -57,10 +68,13 @@
 > 3. 测试包验收期间默认与正式生产数据（线上埋点、错误告警、反馈群）保持隔离，避免污染生产监控。
 
 ### A. 商店更新 & 强更验收
+> 以下修改一律在**测试配置**（staging 地址或仅测试包读取的配置）上做，不要改线上配置，否则真实用户会收到弹窗。
+
 - [ ] **原生版本核对**：关于页展示的版本号与构建号和安装包原生二进制信息完全一致。
-- [ ] **可选更新验证**：后台将 `latest_version` 调高于当前真机版本（`min_supported_version` 不变）→ 冷启动后在安全页弹出可选更新 → 点击「稍后再说」关闭 → 杀掉重开 App，**确认不再重复弹出**。
-- [ ] **强更锁定验证**：后台将 `min_supported_version` 调高于当前真机版本 → 冷启动弹出强更弹窗 → **确认无关闭按钮、点遮罩和返回键均无法跳过** → 点主按钮能正确跳至商店页 → 未更新直接切回 App，弹窗仍保持锁定态。
+- [ ] **可选更新验证**：将 `latest_version` 调高于当前真机版本（`min_supported_version` 不变）→ 冷启动后在安全页弹出可选更新 → 点击「稍后再说」关闭 → 杀掉重开 App，**确认不再重复弹出**。
+- [ ] **强更锁定验证**：将 `latest_version` 和 `min_supported_version` **都**调高于当前真机版本，且最低版本不超过最新版本（只调最低版本会被判为错配，不弹窗）→ 冷启动弹出强更弹窗 → **确认无关闭按钮、点遮罩和返回键均无法跳过** → 点主按钮能正确跳至商店页 → 未更新直接切回 App，弹窗仍保持锁定态；再次去商店并断网后立刻切回，确认会马上核对并改为可关闭。
 - [ ] **断网防锁死 & 同步失败降级验证**：飞行模式下冷启动 App → 确认不会拿历史本地缓存触发强更锁死 App；在线核对后再切飞行模式回到前台触发同步失败，确认状态安全降级不误锁。
+- [ ] **错配防锁死验证**：分别把 `min_os_version` 调到高于测试机系统、把 `store_url` 改成其他 App 或非商店链接，确认都不弹窗。
 - [ ] **安全页与防打扰验证**：在核心活跃流程（编辑页/录制页/支付中）切回前台触发拉取时，不打断当前操作，回到安全落脚页后才温和展示。
 
 ### B. 热更新（OTA）三层分离验收（RN / Expo）
@@ -71,7 +85,7 @@
 
 #### 第二层：线上交付产物校验
 - [ ] **测试包先行原则**：先编译安装 `staging`（或测试）通道的真机包，确认运行正常后，再在干净 Git 工作区向 `staging` 通道发布一条带无害明显变化的补丁（补丁发布时间必须晚于安装包编译时间）。
-- [ ] 发布后回读线上签名清单，核对 **签名有效、完整补丁 ID、`runtimeVersion`、通道、提交号、是否紧急重启标记**，并下载主 bundle 与附加资源逐一核验 SHA-256 哈希；同时复核 `production` 通道未受影响。
+- [ ] 发布后回读线上签名清单，核对 **签名有效、完整补丁 ID、`runtimeVersion`、通道、提交号、是否紧急重启标记**，并下载主 bundle 与附加资源逐一核验 SHA-256 哈希；同时复核 `production` 通道未受影响；准备推到生产的补丁，还要确认打进 JS 的接口地址等环境变量是生产值。
 
 #### 第三层：真机冷启动实际运行态验收
 - [ ] **冷启动静默生效**：在测试机打开 App 停留数秒（让后台静默检查并下载）→ 彻底杀掉 App 进程 → 重新冷启动 → 确认改动已生效。
@@ -79,7 +93,7 @@
 - [ ] **保护态防打断验证**：处于活跃任务、路由栈底存在未保存草稿、或处于购买/恢复流程中时，确认不会触发长后台自动重启或紧急弹窗打断；仅下拉控制中心（`inactive`）不计入后台停留时长。
 - [ ] **手动重启反馈验证**：处于保护态下若触发手动重启封装，确认按钮有明确提示而非点按无反应。
 - [ ] **商店强更优先级验证**：同时存在商店强更和 OTA 补丁时，优先弹出商店强更，不双弹冲突。
-- [ ] **紧急补丁与回滚演练**：在 `staging` 分别验证带紧急标记补丁（安全页弹出重启提示）与常规补丁（不弹窗、下次冷启动生效）；并在 `staging` 真实演练一次回滚（EAS：`eas update:republish --group <上一组正常补丁 ID>` 或 `eas update:roll-back-to-embedded`，灰度中用 `eas update:revert-update-rollout`），同时确认回滚回旧版内置包后商店更新策略缓存仍可读、不丢强更能力。
+- [ ] **紧急补丁与回滚演练**：在 `staging` 分别验证带紧急标记补丁（安全页弹出重启提示）与常规补丁（不弹窗、下次冷启动生效）；并在 `staging` 真实演练一次回滚（EAS：`eas update:republish --group <上一组正常补丁 ID>` 或 `eas update:roll-back-to-embedded`，灰度中先用 `eas update:revert-update-rollout` 撤回，灰度未结束时直接回滚会被拦下），同时确认回滚回旧版内置包后商店更新策略缓存仍可读、不丢强更能力。
 
 ---
 
@@ -89,6 +103,8 @@
 | --- | --- | --- |
 | 发了热更新，但真机怎么重启都不生效 | ① 安装包内嵌通道与发布通道不一致；② 补丁发布时间早于测试包构建时间；③ `runtimeVersion` 不匹配；④ 安装包实际关闭了 OTA 开关 | 回读安装包内 `Expo.plist` 核对开关/通道/`runtimeVersion`；在装机后重新发一条更新时间戳的补丁 |
 | 启动时同一个补丁被检查、下载两次 | `checkAutomatically` 仍是默认 `ON_LOAD`，与代码里的手动检查叠加 | 改为 `ON_ERROR_RECOVERY` 并重新打包（原生配置，热更新改不了） |
+| 紧急补丁在测试包能弹重启提示，推到生产后不弹 | `ota_urgent_update_ids` 填的是 staging 的补丁 ID，`republish` 到生产后 ID 已变 | 改填推生产那次 `--json` 输出里对应平台的 update ID |
+| 部分老手机被强更锁住，商店里没有「更新」按钮 | 新版本提高了最低系统要求，老系统装不上 | 立即把 `min_supported_version` 调回并关闭 `force_update`；之后填写 `min_os_version`，它只保护已内置这项检查的版本，更旧的版本不能对其开强更 |
 | 开发时一调用检查更新就报错 | 开发模式 / Expo Go 中热更新未启用 | 调用前判断 `Updates.isEnabled`，为 `false` 直接跳过 |
 | 调用 `reloadAsync()` 后 iOS 白屏 | iOS `SceneDelegate` 未把主 `window` 绑定到 `appDelegate.window` | 检查 `AppDelegate` / `SceneDelegate` 窗口赋值 |
 | 点击「立即重启」毫无反应 | 封装的重启函数因 `hasProtectedWork` 或 OTA 未启用拦截后静默返回，UI 未处理拦截结果 | 让封装函数返回明确状态并区分「被保护态拦截 / 未启用 / 底层抛错」，给用户可读提示 |
